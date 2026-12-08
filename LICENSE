@@ -1,0 +1,7 @@
+GPL-2.0-only
+
+Kernel patches in patches/ modify the Linux kernel (android13-5.15) and are
+distributed under the GNU General Public License v2.0 only (SPDX-License-Identifier: GPL-2.0-only),
+matching the upstream Linux kernel and OPLUS F2FS open-source kernel code.
+
+See https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt for the full license text.

@@ -1,0 +1,5 @@
+/out/
+**/__pycache__/
+*.pyc
+/reference/stock_boot.img
+/reference/stock_vbmeta_b.img

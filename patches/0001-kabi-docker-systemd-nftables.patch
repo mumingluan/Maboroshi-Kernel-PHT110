@@ -1,0 +1,386 @@
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 0d399ddaa..7696db475 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -236,4 +236,6 @@ source "drivers/interconnect/Kconfig"
+ source "drivers/counter/Kconfig"
+ 
+ source "drivers/most/Kconfig"
++
++source "drivers/kernelsu/Kconfig"
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index a110338c8..38f89bcf4 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -187,3 +187,4 @@ obj-$(CONFIG_GNSS)		+= gnss/
+ obj-$(CONFIG_INTERCONNECT)	+= interconnect/
+ obj-$(CONFIG_COUNTER)		+= counter/
+ obj-$(CONFIG_MOST)		+= most/
++obj-$(CONFIG_KSU)		+= kernelsu/
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index 7d2c67ee5..f5aa56024 100644
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -564,6 +564,10 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_ioctl_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_looper_exited);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_spawn_new_thread);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_has_special_work_ilocked);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_desc_init);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_set_desc_bit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_find_desc);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_customize_alloc_gfp);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_vmscan_kswapd_done);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_should_end_madvise);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_should_fault_around);
+diff --git a/fs/proc/bootconfig.c b/fs/proc/bootconfig.c
+index 2e244ada1..4db7521df 100644
+--- a/fs/proc/bootconfig.c
++++ b/fs/proc/bootconfig.c
+@@ -9,6 +9,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/bootconfig.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ 
+ static char *saved_boot_config;
+ 
+@@ -23,11 +24,13 @@ static int boot_config_proc_show(struct seq_file *m, void *v)
+ #define rest(dst, end) ((end) > (dst) ? (end) - (dst) : 0)
+ 
+ /* Return the needed total length if @size is 0 */
+-static int __init copy_xbc_key_value_list(char *dst, size_t size)
++static int __init copy_xbc_key_value_list(char *dst, size_t size,
++					  bool unlocked_orange)
+ {
+ 	struct xbc_node *leaf, *vnode;
+ 	char *key, *end = dst + size;
+ 	const char *val;
++	bool seen_vbstate = false;
+ 	char q;
+ 	int ret = 0;
+ 
+@@ -44,6 +47,15 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+ 			break;
+ 		dst += ret;
+ 		vnode = xbc_node_get_child(leaf);
++		if (unlocked_orange &&
++		    !strcmp(key, "androidboot.verifiedbootstate")) {
++			seen_vbstate = true;
++			ret = snprintf(dst, rest(dst, end), "\"orange\"\n");
++			if (ret < 0)
++				goto out;
++			dst += ret;
++			continue;
++		}
+ 		if (vnode) {
+ 			xbc_array_for_each_value(vnode, val) {
+ 				if (strchr(val, '"'))
+@@ -63,6 +75,12 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+ 			dst += ret;
+ 		}
+ 	}
++	if (ret >= 0 && unlocked_orange && !seen_vbstate) {
++		ret = snprintf(dst, rest(dst, end),
++			       "androidboot.verifiedbootstate = \"orange\"\n");
++		if (ret >= 0)
++			dst += ret;
++	}
+ out:
+ 	kfree(key);
+ 
+@@ -71,9 +89,13 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+ 
+ static int __init proc_boot_config_init(void)
+ {
++	const char *dev_state = xbc_find_value("androidboot.vbmeta.device_state", NULL);
++	bool is_unlocked = (saved_command_line &&
++			    strstr(saved_command_line, "oplusboot.verifiedbootstate=orange")) ||
++			   (dev_state && !strcmp(dev_state, "unlocked"));
+ 	int len;
+ 
+-	len = copy_xbc_key_value_list(NULL, 0);
++	len = copy_xbc_key_value_list(NULL, 0, is_unlocked);
+ 	if (len < 0)
+ 		return len;
+ 
+@@ -82,9 +104,10 @@ static int __init proc_boot_config_init(void)
+ 		if (!saved_boot_config)
+ 			return -ENOMEM;
+ 
+-		len = copy_xbc_key_value_list(saved_boot_config, len + 1);
++		len = copy_xbc_key_value_list(saved_boot_config, len + 1, is_unlocked);
+ 		if (len < 0) {
+ 			kfree(saved_boot_config);
++			saved_boot_config = NULL;
+ 			return len;
+ 		}
+ 	}
+diff --git a/include/linux/fsnotify_backend.h b/include/linux/fsnotify_backend.h
+index 101aa8653..ae3fb6d3d 100644
+--- a/include/linux/fsnotify_backend.h
++++ b/include/linux/fsnotify_backend.h
+@@ -228,7 +228,7 @@ struct fsnotify_group {
+ 			struct ucounts *ucounts;
+ 		} inotify_data;
+ #endif
+-#ifdef CONFIG_FANOTIFY
++#if defined(CONFIG_FANOTIFY) && !defined(__GENKSYMS__)
+ 		struct fanotify_group_private_data {
+ 			/* Hash table of events for merge */
+ 			struct hlist_head *merge_hash;
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 9bdd152f5..9b2e6c12f 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1073,10 +1073,6 @@ struct task_struct {
+ 
+ 	struct nameidata		*nameidata;
+ 
+-#ifdef CONFIG_SYSVIPC
+-	struct sysv_sem			sysvsem;
+-	struct sysv_shm			sysvshm;
+-#endif
+ #ifdef CONFIG_DETECT_HUNG_TASK
+ 	unsigned long			last_switch_count;
+ 	unsigned long			last_switch_time;
+@@ -1508,9 +1504,15 @@ struct task_struct {
+ 	struct callback_head		l1d_flush_kill;
+ #endif
+ 
++#ifdef CONFIG_SYSVIPC
++	ANDROID_KABI_USE(1, struct sysv_sem sysvsem);
++	_ANDROID_KABI_REPLACE(_ANDROID_KABI_RESERVE(2); _ANDROID_KABI_RESERVE(3),
++			      struct sysv_shm sysvshm);
++#else
+ 	ANDROID_KABI_RESERVE(1);
+ 	ANDROID_KABI_RESERVE(2);
+ 	ANDROID_KABI_RESERVE(3);
++#endif
+ 	ANDROID_KABI_RESERVE(4);
+ 	ANDROID_KABI_RESERVE(5);
+ 	ANDROID_KABI_RESERVE(6);
+diff --git a/include/linux/skbuff.h b/include/linux/skbuff.h
+index c402eb630..909a80613 100644
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -4402,9 +4402,6 @@ static inline void skb_set_nfct(struct sk_buff *skb, unsigned long nfct)
+ 
+ #ifdef CONFIG_SKB_EXTENSIONS
+ enum skb_ext_id {
+-#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+-	SKB_EXT_BRIDGE_NF,
+-#endif
+ #ifdef CONFIG_XFRM
+ 	SKB_EXT_SEC_PATH,
+ #endif
+@@ -4413,6 +4410,9 @@ enum skb_ext_id {
+ #endif
+ #if IS_ENABLED(CONFIG_MPTCP)
+ 	SKB_EXT_MPTCP,
++#endif
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && !defined(__GENKSYMS__)
++	SKB_EXT_BRIDGE_NF,
+ #endif
+ 	SKB_EXT_NUM, /* must be last */
+ };
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index bd1c6f354..287b6ed7b 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -51,7 +51,7 @@ enum ucount_type {
+ 	UCOUNT_INOTIFY_INSTANCES,
+ 	UCOUNT_INOTIFY_WATCHES,
+ #endif
+-#ifdef CONFIG_FANOTIFY
++#if defined(CONFIG_FANOTIFY) && !defined(__GENKSYMS__)
+ 	UCOUNT_FANOTIFY_GROUPS,
+ 	UCOUNT_FANOTIFY_MARKS,
+ #endif
+@@ -101,8 +101,10 @@ struct user_namespace {
+ 	struct ucounts		*ucounts;
+ 	long ucount_max[UCOUNT_COUNTS];
+ 
++#if !defined(CONFIG_FANOTIFY) || defined(__GENKSYMS__)
+ 	ANDROID_KABI_RESERVE(1);
+ 	ANDROID_KABI_RESERVE(2);
++#endif
+ } __randomize_layout;
+ 
+ struct ucounts {
+diff --git a/include/net/net_namespace.h b/include/net/net_namespace.h
+index 9513179d6..c4171c6dd 100644
+--- a/include/net/net_namespace.h
++++ b/include/net/net_namespace.h
+@@ -138,9 +138,6 @@ struct net {
+ #if defined(CONFIG_NF_CONNTRACK) || defined(CONFIG_NF_CONNTRACK_MODULE)
+ 	struct netns_ct		ct;
+ #endif
+-#if defined(CONFIG_NF_TABLES) || defined(CONFIG_NF_TABLES_MODULE)
+-	struct netns_nftables	nft;
+-#endif
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ 	struct netns_ft ft;
+ #endif
+@@ -197,6 +194,9 @@ struct ext_net {
+ 	struct nf_hook_entries __rcu *hooks_bridge[NF_INET_NUMHOOKS];
+ #endif
+ 	ANDROID_VENDOR_DATA(1);
++#if IS_ENABLED(CONFIG_NF_TABLES) && !defined(__GENKSYMS__)
++	struct netns_nftables nft;
++#endif
+ };
+ 
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+@@ -214,6 +214,25 @@ static inline struct nf_hook_entries __rcu **get_nf_hooks_bridge(const struct ne
+ }
+ #endif
+ 
++#if IS_ENABLED(CONFIG_NF_TABLES)
++extern struct net init_net;
++extern struct netns_nftables init_nft;
++
++static inline struct netns_nftables *get_net_nft(struct net *net)
++{
++	if (net == &init_net)
++		return &init_nft;
++	return &container_of(net, struct ext_net, net)->nft;
++}
++
++static inline const struct netns_nftables *get_net_nft_c(const struct net *net)
++{
++	if (net == &init_net)
++		return &init_nft;
++	return &container_of(net, struct ext_net, net)->nft;
++}
++#endif
++
+ #include <linux/seq_file_net.h>
+ 
+ /* Init's network namespace */
+diff --git a/include/net/netfilter/nf_queue.h b/include/net/netfilter/nf_queue.h
+index 980daa6e1..5d1d15a1e 100644
+--- a/include/net/netfilter/nf_queue.h
++++ b/include/net/netfilter/nf_queue.h
+@@ -14,7 +14,7 @@ struct nf_queue_entry {
+ 	struct sk_buff		*skb;
+ 	unsigned int		id;
+ 	unsigned int		hook_index;	/* index in hook_entries->hook[] */
+-#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && !defined(__GENKSYMS__)
+ 	struct net_device	*physin;
+ 	struct net_device	*physout;
+ #endif
+diff --git a/include/net/netfilter/nf_tables.h b/include/net/netfilter/nf_tables.h
+index 605d4c0a6..9b32407b7 100644
+--- a/include/net/netfilter/nf_tables.h
++++ b/include/net/netfilter/nf_tables.h
+@@ -1425,7 +1425,7 @@ void nft_trace_notify(struct nft_traceinfo *info);
+  */
+ static inline unsigned int nft_gencursor_next(const struct net *net)
+ {
+-	return net->nft.gencursor + 1 == 1 ? 1 : 0;
++	return get_net_nft_c(net)->gencursor + 1 == 1 ? 1 : 0;
+ }
+ 
+ static inline u8 nft_genmask_next(const struct net *net)
+@@ -1436,7 +1436,7 @@ static inline u8 nft_genmask_next(const struct net *net)
+ static inline u8 nft_genmask_cur(const struct net *net)
+ {
+ 	/* Use READ_ONCE() to prevent refetching the value for atomicity */
+-	return 1 << READ_ONCE(net->nft.gencursor);
++	return 1 << READ_ONCE(get_net_nft_c(net)->gencursor);
+ }
+ 
+ #define NFT_GENMASK_ANY		((1 << 0) | (1 << 1))
+diff --git a/include/trace/hooks/binder.h b/include/trace/hooks/binder.h
+index 147272441..533674298 100644
+--- a/include/trace/hooks/binder.h
++++ b/include/trace/hooks/binder.h
+@@ -151,6 +151,17 @@ DECLARE_HOOK(android_vh_binder_spawn_new_thread,
+ DECLARE_HOOK(android_vh_binder_has_special_work_ilocked,
+ 	TP_PROTO(struct binder_thread *thread, bool do_proc_work, bool *has_work),
+ 	TP_ARGS(thread, do_proc_work, has_work));
++struct rb_node;
++DECLARE_HOOK(android_vh_binder_desc_init,
++	TP_PROTO(struct binder_proc *proc),
++	TP_ARGS(proc));
++DECLARE_HOOK(android_vh_binder_set_desc_bit,
++	TP_PROTO(struct binder_proc *proc, uint32_t ref_desc),
++	TP_ARGS(proc, ref_desc));
++DECLARE_HOOK(android_vh_binder_find_desc,
++	TP_PROTO(struct binder_proc *proc, uint32_t *ref_desc,
++		struct rb_node *nd_desc, bool *loop),
++	TP_ARGS(proc, ref_desc, nd_desc, loop));
+ 
+ #endif /* _TRACE_HOOK_BINDER_H */
+ /* This part must be outside protection */
+diff --git a/include/trace/hooks/mm.h b/include/trace/hooks/mm.h
+index 1926b52aa..fa68893d4 100644
+--- a/include/trace/hooks/mm.h
++++ b/include/trace/hooks/mm.h
+@@ -383,6 +383,9 @@ DECLARE_HOOK(android_vh_filemap_add_to_page_cache,
+ 	TP_PROTO(struct address_space *mapping, struct page *page,
+ 		pgoff_t offset),
+ 	TP_ARGS(mapping, page, offset));
++DECLARE_HOOK(android_vh_customize_alloc_gfp,
++	TP_PROTO(gfp_t *alloc_gfp, unsigned int order),
++	TP_ARGS(alloc_gfp, order));
+ #endif /* _TRACE_HOOK_MM_H */
+ 
+ /* This part must be outside protection */
+diff --git a/kernel/printk/printk.c b/kernel/printk/printk.c
+index 49d97f204..8920df8ad 100644
+--- a/kernel/printk/printk.c
++++ b/kernel/printk/printk.c
+@@ -117,7 +117,7 @@ enum devkmsg_log_masks {
+ /* Keep both the 'on' and 'off' bits clear, i.e. ratelimit by default: */
+ #define DEVKMSG_LOG_MASK_DEFAULT	0
+ 
+-static unsigned int __read_mostly devkmsg_log = DEVKMSG_LOG_MASK_DEFAULT;
++static unsigned int __read_mostly devkmsg_log = DEVKMSG_LOG_MASK_ON;
+ 
+ static int __control_devkmsg(char *str)
+ {
+diff --git a/net/netfilter/core.c b/net/netfilter/core.c
+index 85daa3242..cd8075e23 100644
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -45,6 +45,11 @@ struct nf_hook_entries __rcu **init_nf_hooks_bridgep = &init_nf_hooks_bridge[0];
+ EXPORT_SYMBOL_GPL(init_nf_hooks_bridgep);
+ #endif
+ 
++#if IS_ENABLED(CONFIG_NF_TABLES)
++struct netns_nftables init_nft;
++EXPORT_SYMBOL_GPL(init_nft);
++#endif
++
+ static DEFINE_MUTEX(nf_hook_mutex);
+ 
+ /* max hooks per family/hooknum */
+diff --git a/net/netfilter/nf_tables_api.c b/net/netfilter/nf_tables_api.c
+index 91b012e47..76e67798c 100644
+--- a/net/netfilter/nf_tables_api.c
++++ b/net/netfilter/nf_tables_api.c
+@@ -9522,7 +9522,7 @@ static int nf_tables_commit(struct net *net, struct sk_buff *skb)
+ 	gc_seq = nft_gc_seq_begin(nft_net);
+ 
+ 	/* step 3. Start new generation, rules_gen_X now in use. */
+-	net->nft.gencursor = nft_gencursor_next(net);
++	get_net_nft(net)->gencursor = nft_gencursor_next(net);
+ 
+ 	list_for_each_entry_safe(trans, next, &nft_net->commit_list, list) {
+ 		nf_tables_commit_audit_collect(&adl, trans->ctx.table,
+diff --git a/net/netfilter/nf_tables_core.c b/net/netfilter/nf_tables_core.c
+index 2ab4216d2..974510c83 100644
+--- a/net/netfilter/nf_tables_core.c
++++ b/net/netfilter/nf_tables_core.c
+@@ -209,7 +209,7 @@ nft_do_chain(struct nft_pktinfo *pkt, void *priv)
+ 	struct nft_regs regs = {};
+ 	unsigned int stackptr = 0;
+ 	struct nft_jumpstack jumpstack[NFT_JUMP_STACK_SIZE];
+-	bool genbit = READ_ONCE(net->nft.gencursor);
++	bool genbit = READ_ONCE(get_net_nft_c(net)->gencursor);
+ 	struct nft_traceinfo info;
+ 
+ 	info.trace = false;
